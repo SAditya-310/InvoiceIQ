@@ -1,0 +1,539 @@
+openapi: 3.1.0
+info:
+  title: InvoiceIQ API
+  version: 0.1.0
+  description: >
+    Initial upload, extraction, review, and save contract. Authentication is
+    expected to provide a trusted actor identity; the authentication mechanism
+    is not selected in this contract.
+servers:
+  - url: http://localhost:3000
+paths:
+  /invoices:
+    post:
+      operationId: uploadInvoice
+      summary: Upload an invoice for processing
+      description: >
+        Accepts a PDF, JPG, or PNG, validates its signature, stores the original
+        document, creates an invoice record, and records a queued processing
+        job. The worker that consumes queued jobs is implemented separately.
+        Processing status can be checked with GET /invoices/{invoiceId}.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: Original invoice document. Allowed types are PDF, JPG, JPEG, and PNG.
+      responses:
+        "202":
+          description: Invoice stored and a processing job queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvoiceSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "413":
+          description: Upload exceeds the configured request size limit
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "415":
+          description: Unsupported document type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /invoices/{invoiceId}:
+    parameters:
+      - $ref: "#/components/parameters/InvoiceId"
+    get:
+      operationId: getInvoice
+      summary: Get invoice details and processing result
+      responses:
+        "200":
+          description: Current invoice record
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Invoice"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /invoices/{invoiceId}/review:
+    parameters:
+      - $ref: "#/components/parameters/InvoiceId"
+    patch:
+      operationId: updateInvoiceReview
+      summary: Save reviewer corrections
+      description: >
+        Applies only supplied field values, sets their provenance to manual,
+        and writes an audit event for each changed field. Does not advance the
+        invoice to pending_approval; workflow transitions are a separate step.
+        The authenticated actor identity is resolved by the server.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewUpdate"
+      responses:
+        "200":
+          description: Corrections saved; invoice remains in needs_review
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Invoice"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Revision conflict or invoice is not currently reviewable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "422":
+          description: One or more field values failed validation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /invoices/{invoiceId}/events:
+    parameters:
+      - $ref: "#/components/parameters/InvoiceId"
+    get:
+      operationId: listInvoiceEvents
+      summary: List invoice audit events
+      responses:
+        "200":
+          description: Audit history in chronological order
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - events
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AuditEvent"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  parameters:
+    InvoiceId:
+      name: invoiceId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    NotFound:
+      description: Invoice not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+
+  schemas:
+    InvoiceStatus:
+      type: string
+      enum:
+        - uploaded
+        - processing
+        - needs_review
+        - pending_approval
+        - approved
+        - rejected
+        - payment_pending
+        - paid
+        - processing_failed
+
+    InvoiceSummary:
+      type: object
+      required:
+        - id
+        - status
+        - revision
+        - createdAt
+        - processingJob
+      properties:
+        id:
+          type: string
+        status:
+          $ref: "#/components/schemas/InvoiceStatus"
+        revision:
+          type: integer
+          minimum: 1
+        createdAt:
+          type: string
+          format: date-time
+        processingJob:
+          $ref: "#/components/schemas/ProcessingJob"
+
+    Invoice:
+      allOf:
+        - $ref: "#/components/schemas/InvoiceSummary"
+        - type: object
+          required:
+            - document
+            - fields
+            - updatedAt
+          properties:
+            document:
+              $ref: "#/components/schemas/StoredDocument"
+            processingJob:
+              $ref: "#/components/schemas/ProcessingJob"
+            fields:
+              $ref: "#/components/schemas/InvoiceFields"
+            processingError:
+              type:
+                - string
+                - "null"
+              description: Present only when processing failed; must not contain secrets or internal stack traces.
+            updatedAt:
+              type: string
+              format: date-time
+
+    ProcessingJob:
+      type: object
+      required:
+        - id
+        - status
+        - queuedAt
+        - error
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum:
+            - queued
+            - processing
+            - completed
+            - failed
+        queuedAt:
+          type: string
+          format: date-time
+        error:
+          type:
+            - string
+            - "null"
+
+    StoredDocument:
+      type: object
+      required:
+        - filename
+        - contentType
+        - sizeBytes
+        - sha256
+      properties:
+        filename:
+          type: string
+        contentType:
+          type: string
+          enum:
+            - application/pdf
+            - image/jpeg
+            - image/png
+        sizeBytes:
+          type: integer
+          minimum: 1
+        sha256:
+          type: string
+          pattern: "^[a-fA-F0-9]{64}$"
+
+    InvoiceFields:
+      type: object
+      required:
+        - vendorName
+        - invoiceNumber
+        - issueDate
+        - dueDate
+        - currency
+        - subtotal
+        - tax
+        - total
+        - lineItems
+      properties:
+        vendorName:
+          $ref: "#/components/schemas/TextField"
+        invoiceNumber:
+          $ref: "#/components/schemas/TextField"
+        issueDate:
+          $ref: "#/components/schemas/DateField"
+        dueDate:
+          $ref: "#/components/schemas/DateField"
+        currency:
+          $ref: "#/components/schemas/CurrencyField"
+        subtotal:
+          $ref: "#/components/schemas/MoneyField"
+        tax:
+          $ref: "#/components/schemas/MoneyField"
+        total:
+          $ref: "#/components/schemas/MoneyField"
+        lineItems:
+          type: array
+          items:
+            $ref: "#/components/schemas/LineItem"
+
+    TextField:
+      allOf:
+        - $ref: "#/components/schemas/FieldProvenance"
+        - type: object
+          required:
+            - value
+          properties:
+            value:
+              type:
+                - string
+                - "null"
+
+    DateField:
+      allOf:
+        - $ref: "#/components/schemas/FieldProvenance"
+        - type: object
+          required:
+            - value
+          properties:
+            value:
+              type:
+                - string
+                - "null"
+              format: date
+
+    CurrencyField:
+      allOf:
+        - $ref: "#/components/schemas/FieldProvenance"
+        - type: object
+          required:
+            - value
+          properties:
+            value:
+              type:
+                - string
+                - "null"
+              pattern: "^[A-Z]{3}$"
+              description: ISO 4217 alphabetic currency code.
+
+    MoneyField:
+      allOf:
+        - $ref: "#/components/schemas/FieldProvenance"
+        - type: object
+          required:
+            - value
+          properties:
+            value:
+              type:
+                - string
+                - "null"
+              pattern: "^-?[0-9]+(\\.[0-9]+)?$"
+              description: Decimal amount encoded as a string to avoid floating-point rounding.
+
+    FieldProvenance:
+      type: object
+      required:
+        - confidence
+        - source
+        - pageNumber
+        - coordinates
+        - coordinateSpace
+      properties:
+        confidence:
+          type:
+            - number
+            - "null"
+          minimum: 0
+          maximum: 1
+        source:
+          type:
+            - string
+            - "null"
+          enum:
+            - pdf_text
+            - easyocr
+            - manual
+            - null
+        pageNumber:
+          type:
+            - integer
+            - "null"
+          minimum: 1
+        coordinates:
+          oneOf:
+            - type: "null"
+            - type: array
+              minItems: 4
+              items:
+                type: array
+                prefixItems:
+                  - type: number
+                  - type: number
+                minItems: 2
+                maxItems: 2
+        coordinateSpace:
+          type:
+            - string
+            - "null"
+          enum:
+            - pixels
+            - pdf_points
+            - null
+
+    LineItem:
+      type: object
+      required:
+        - description
+        - quantity
+        - unitPrice
+        - amount
+      properties:
+        description:
+          $ref: "#/components/schemas/TextField"
+        quantity:
+          $ref: "#/components/schemas/MoneyField"
+        unitPrice:
+          $ref: "#/components/schemas/MoneyField"
+        amount:
+          $ref: "#/components/schemas/MoneyField"
+
+    ReviewUpdate:
+      type: object
+      additionalProperties: false
+      required:
+        - expectedRevision
+        - fields
+      properties:
+        expectedRevision:
+          type: integer
+          minimum: 1
+          description: Current revision from GET /invoices/{invoiceId}; prevents lost updates.
+        fields:
+          type: object
+          minProperties: 1
+          additionalProperties: false
+          properties:
+            vendorName:
+              type:
+                - string
+                - "null"
+            invoiceNumber:
+              type:
+                - string
+                - "null"
+            issueDate:
+              type:
+                - string
+                - "null"
+              format: date
+            dueDate:
+              type:
+                - string
+                - "null"
+              format: date
+            currency:
+              type:
+                - string
+                - "null"
+              pattern: "^[A-Z]{3}$"
+            subtotal:
+              $ref: "#/components/schemas/NullableMoney"
+            tax:
+              $ref: "#/components/schemas/NullableMoney"
+            total:
+              $ref: "#/components/schemas/NullableMoney"
+
+    NullableMoney:
+      type:
+        - string
+        - "null"
+      pattern: "^-?[0-9]+(\\.[0-9]+)?$"
+
+    AuditEvent:
+      type: object
+      required:
+        - id
+        - invoiceId
+        - actorId
+        - action
+        - occurredAt
+      properties:
+        id:
+          type: string
+        invoiceId:
+          type: string
+        actorId:
+          type: string
+          description: Trusted authenticated user or system identity; never accepted from an untrusted request body.
+        action:
+          type: string
+          enum:
+            - invoice_uploaded
+            - extraction_completed
+            - extraction_failed
+            - review_field_updated
+        fieldName:
+          type:
+            - string
+            - "null"
+        previousValue:
+          type:
+            - string
+            - "null"
+        newValue:
+          type:
+            - string
+            - "null"
+        occurredAt:
+          type: string
+          format: date-time
+
+    ApiError:
+      type: object
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true

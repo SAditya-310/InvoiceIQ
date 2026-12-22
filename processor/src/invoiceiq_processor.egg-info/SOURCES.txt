@@ -1,0 +1,10 @@
+README.md
+pyproject.toml
+src/invoiceiq_processor/__init__.py
+src/invoiceiq_processor/ocr.py
+src/invoiceiq_processor.egg-info/PKG-INFO
+src/invoiceiq_processor.egg-info/SOURCES.txt
+src/invoiceiq_processor.egg-info/dependency_links.txt
+src/invoiceiq_processor.egg-info/requires.txt
+src/invoiceiq_processor.egg-info/top_level.txt
+tests/test_ocr.py
