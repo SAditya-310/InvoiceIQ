@@ -6,6 +6,7 @@ from .ocr import (
     TextRegion,
     UnsupportedDocumentError,
 )
+from .fields import extract_invoice_fields
 
 __all__ = [
     "DocumentExtraction",
@@ -14,4 +15,5 @@ __all__ = [
     "PageExtraction",
     "TextRegion",
     "UnsupportedDocumentError",
+    "extract_invoice_fields",
 ]

@@ -1,48 +1,71 @@
-# InvoiceIQ API
+# InvoiceIQ FastAPI backend
 
-The initial Node API accepts invoice uploads, validates document signatures,
-stores originals on the local filesystem, and stores invoice/job metadata in
-MongoDB. The upload creates a `queued` processing job; connecting a worker to
-the Python processor is the next integration step.
+The FastAPI service validates PDF/JPG/PNG uploads, stores originals locally,
+persists invoice records in MongoDB, and runs a background worker using the
+Python EasyOCR processor. Supported invoice fields are extracted with source,
+confidence, page, and coordinate provenance, then saved for reviewer
+correction. Each completed extraction is also compared with recent invoices
+and checked for total-calculation inconsistencies.
+The assessment includes evidence, similar-invoice candidates, a review score,
+and a recommended action; it prioritizes human review and is not a fraud
+determination.
 
 ## Requirements
 
-- Node.js 20 or newer
+- Python 3.10 or newer
 - MongoDB
 
-## Run locally
+## Install and run on Windows
 
-From this directory:
+Create the shared Python environment and install the OCR plus API dependencies:
 
 ```powershell
-npm install
+cd C:\Projects\InvoiceIQ\processor
+if (!(Test-Path .venv\Scripts\python.exe)) { py -3 -m venv .venv }
+.\.venv\Scripts\python.exe -m pip install -e . -r ..\api\requirements-dev.txt
+```
+
+Set MongoDB configuration and start the API:
+
+```powershell
 $env:MONGODB_URI = "mongodb://127.0.0.1:27017"
 $env:MONGODB_DB = "invoiceiq"
-npm start
+cd C:\Projects\InvoiceIQ\api
+..\processor\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-The local upload directory defaults to `api/data/uploads`. Override it with
-`UPLOAD_DIR`. `MAX_UPLOAD_BYTES` defaults to 15 MiB and can be changed through
-the environment.
+The first OCR run may download EasyOCR model files. The worker checks MongoDB
+for queued invoices, so queued uploads are resumed when the API starts.
+`UPLOAD_DIR` defaults to `api/data/uploads`; `WEB_ORIGIN` defaults to
+`http://localhost:5173`; and `MAX_UPLOAD_BYTES` defaults to 15 MiB.
+Risk-level cutoffs default to 25 for medium and 60 for high. Override them with
+`INVOICE_RISK_MEDIUM_THRESHOLD` and `INVOICE_RISK_HIGH_THRESHOLD` (integers
+where `1 <= medium < high <= 100`).
 
-For local development, audit records use the `local-development` actor unless
-an authentication middleware sets `request.auth.userId`. The API does not yet
-provide authentication and must not be exposed as a production service until
-trusted authentication and authorization are added.
+This is a local development service with no authentication. Do not expose it
+outside a trusted development environment.
 
-## Upload
+## Routes
 
-```powershell
-curl.exe -F "file=@C:\path\to\invoice.png" http://localhost:3000/invoices
-```
+- `POST /invoices` — upload a document and queue extraction.
+- `GET /invoices` — list the latest 100 invoices.
+- `GET /invoices/{invoiceId}` — fetch an invoice and extraction result.
+- `PATCH /invoices/{invoiceId}/review` — save reviewer corrections with an
+  expected revision and audit events.
+- `GET /invoices/{invoiceId}/events` — read the audit history.
+- `GET /health` — service readiness.
 
-The API responds with HTTP 202 and the invoice ID, lifecycle status
-(`uploaded`), and processing job status (`queued`). Query that invoice with
-`GET /invoices/{invoiceId}`. Stored filesystem keys are never returned by the
-API.
+Interactive API documentation is available at `http://localhost:8000/docs`.
+
+Duplicate checks use normalized vendor/invoice identifiers, amount and
+currency agreement, and a compact lexical fingerprint of OCR text; no
+embedding model or external AI service is used. Only the most recent 500
+invoices are considered by this first local implementation.
 
 ## Test
 
+From `api`:
+
 ```powershell
-npm test
+..\processor\.venv\Scripts\python.exe -m pytest
 ```

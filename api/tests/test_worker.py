@@ -1,0 +1,110 @@
+from invoiceiq_processor.ocr import DocumentExtraction, PageExtraction, TextRegion
+from worker import InvoiceProcessingWorker
+
+
+class FakeRepository:
+    def __init__(self):
+        self.invoice = {
+            "_id": "invoice-1",
+            "status": "uploaded",
+            "revision": 1,
+            "processingJob": {"id": "job-1", "status": "queued"},
+            "document": {"storageKey": "stored.png"},
+            "fields": {},
+        }
+        self.events = []
+
+    def find_recent(self, limit=100):
+        return [self.invoice][:limit]
+
+    def find_next_queued(self):
+        if self.invoice["processingJob"]["status"] == "queued":
+            return self.invoice
+        return None
+
+    def claim_processing(self, invoice, started_at):
+        if self.invoice["processingJob"]["status"] != "queued":
+            return False
+        self.invoice["status"] = "processing"
+        self.invoice["processingJob"]["status"] = "processing"
+        return True
+
+    def complete_processing(
+        self, invoice_id, fields, assessment, fingerprint, event, completed_at
+    ):
+        self.invoice["status"] = "needs_review"
+        self.invoice["processingJob"]["status"] = "completed"
+        self.invoice["fields"] = fields
+        self.invoice["riskAssessment"] = assessment
+        self.invoice["documentFingerprint"] = fingerprint
+        self.events.append(event)
+        return True
+
+    def fail_processing(self, invoice_id, message, event, failed_at):
+        self.invoice["status"] = "processing_failed"
+        self.invoice["processingJob"]["status"] = "failed"
+        self.invoice["processingJob"]["error"] = message
+        self.events.append(event)
+        return True
+
+
+class FakeStorage:
+    def path_for(self, storage_key):
+        return f"C:/uploads/{storage_key}"
+
+
+class FakeProcessor:
+    def extract(self, path):
+        assert path == "C:/uploads/stored.png"
+        region = TextRegion(
+            text="Acme Supplies",
+            confidence=0.94,
+            page_number=1,
+            source="easyocr",
+            coordinates=((1.0, 1.0), (20.0, 1.0), (20.0, 8.0), (1.0, 8.0)),
+            coordinate_space="pixels",
+        )
+        page = PageExtraction(
+            page_number=1,
+            text="Acme Supplies",
+            method="easyocr",
+            regions=(region,),
+        )
+        return DocumentExtraction(source_file="stored.png", pages=(page,))
+
+
+def test_worker_extracts_fields_and_moves_invoice_to_review():
+    repository = FakeRepository()
+    worker = InvoiceProcessingWorker(
+        repository,
+        FakeStorage(),
+        processor=FakeProcessor(),
+    )
+
+    assert worker.process_next()
+    assert repository.invoice["status"] == "needs_review"
+    assert repository.invoice["processingJob"]["status"] == "completed"
+    assert repository.invoice["fields"]["vendorName"]["value"] == "Acme Supplies"
+    assert repository.invoice["fields"]["vendorName"]["source"] == "easyocr"
+    assert repository.invoice["riskAssessment"]["level"] == "low"
+    assert repository.invoice["riskAssessment"]["signals"] == []
+    assert repository.events[0]["action"] == "extraction_completed"
+
+
+def test_worker_records_failure_without_exposing_exception_details():
+    class BrokenProcessor:
+        def extract(self, path):
+            raise RuntimeError("internal detail")
+
+    repository = FakeRepository()
+    worker = InvoiceProcessingWorker(
+        repository,
+        FakeStorage(),
+        processor=BrokenProcessor(),
+    )
+
+    assert worker.process_next()
+    assert repository.invoice["status"] == "processing_failed"
+    assert repository.invoice["processingJob"]["status"] == "failed"
+    assert "internal detail" not in repository.invoice["processingJob"]["error"]
+    assert repository.events[0]["action"] == "extraction_failed"

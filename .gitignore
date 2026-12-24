@@ -5,4 +5,5 @@
 !**/.env.example
 api/data/
 __pycache__/
+.pytest_cache/
 *.py[cod]

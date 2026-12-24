@@ -7,9 +7,64 @@ info:
     expected to provide a trusted actor identity; the authentication mechanism
     is not selected in this contract.
 servers:
-  - url: http://localhost:3000
+  - url: http://localhost:8000
 paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: Check service readiness
+      responses:
+        "200":
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+                    const: ok
   /invoices:
+    get:
+      operationId: listInvoices
+      summary: List the most recent invoices
+      responses:
+        "200":
+          description: Up to 100 invoices in reverse creation order
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - invoices
+                properties:
+                  invoices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Invoice"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    get:
+      operationId: listInvoices
+      summary: List the most recent invoices
+      responses:
+        "200":
+          description: Up to the 100 most recently created invoices
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - invoices
+                properties:
+                  invoices:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Invoice"
+        "500":
+          $ref: "#/components/responses/InternalError"
     post:
       operationId: uploadInvoice
       summary: Upload an invoice for processing
@@ -80,9 +135,9 @@ paths:
       operationId: updateInvoiceReview
       summary: Save reviewer corrections
       description: >
-        Applies only supplied field values, sets their provenance to manual,
-        and writes an audit event for each changed field. Does not advance the
-        invoice to pending_approval; workflow transitions are a separate step.
+        Applies supplied field values to invoices in uploaded or needs_review
+        status, sets their provenance to manual, and writes an audit event for
+        each changed field. The revision is checked to prevent lost updates.
         The authenticated actor identity is resolved by the server.
       requestBody:
         required: true
@@ -92,7 +147,7 @@ paths:
               $ref: "#/components/schemas/ReviewUpdate"
       responses:
         "200":
-          description: Corrections saved; invoice remains in needs_review
+          description: Corrections saved; invoice remains in its current status
           content:
             application/json:
               schema:
@@ -102,7 +157,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Revision conflict or invoice is not currently reviewable
+          description: Revision conflict or invoice is not currently editable
           content:
             application/json:
               schema:
