@@ -6,6 +6,7 @@ class FakeRepository:
     def __init__(self):
         self.invoice = {
             "_id": "invoice-1",
+            "organizationId": "organization-1",
             "status": "uploaded",
             "revision": 1,
             "processingJob": {"id": "job-1", "status": "queued"},
@@ -13,9 +14,11 @@ class FakeRepository:
             "fields": {},
         }
         self.events = []
+        self.duplicate_searches = []
 
-    def find_recent(self, limit=100):
-        return [self.invoice][:limit]
+    def find_duplicate_candidates(self, **criteria):
+        self.duplicate_searches.append(criteria)
+        return []
 
     def find_next_queued(self):
         if self.invoice["processingJob"]["status"] == "queued":
@@ -89,6 +92,7 @@ def test_worker_extracts_fields_and_moves_invoice_to_review():
     assert repository.invoice["riskAssessment"]["level"] == "low"
     assert repository.invoice["riskAssessment"]["signals"] == []
     assert repository.events[0]["action"] == "extraction_completed"
+    assert repository.duplicate_searches == []
 
 
 def test_worker_records_failure_without_exposing_exception_details():

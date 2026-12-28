@@ -18,7 +18,8 @@ EasyOCR for images and scanned PDF pages. Extracted fields retain page number,
 confidence where available, coordinates, coordinate units, and source.
 
 The field parser looks for common invoice labels (invoice number, dates,
-subtotal, tax, total, and explicit currency codes). It is rule-based and may
+subtotal, tax, total, and explicit currency codes), including Indian lakh
+grouping and aggregation of separate CGST/SGST lines. It is rule-based and may
 leave fields blank or misread unusual layouts, so reviewers should verify
 results before approval. Numeric dates are interpreted as day-first. Line-item
 extraction is not implemented yet.

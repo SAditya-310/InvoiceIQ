@@ -1,4 +1,12 @@
-from assessment import RiskPolicy, assess_invoice, document_fingerprint
+from datetime import date
+from decimal import Decimal
+
+from assessment import (
+    RiskPolicy,
+    assess_invoice,
+    document_fingerprint,
+    duplicate_search_bounds,
+)
 
 
 def field(value):
@@ -144,3 +152,36 @@ def test_risk_level_thresholds_are_configurable():
 
     assert assessment["score"] == 70
     assert assessment["level"] == "medium"
+
+
+def test_duplicate_search_bounds_apply_vendor_date_and_five_percent_amount():
+    bounds = duplicate_search_bounds(
+        {
+            "vendorName": field("Acme, Inc."),
+            "issueDate": field("2025-04-15"),
+            "total": field("100.00"),
+            "currency": field("USD"),
+        }
+    )
+
+    assert bounds == {
+        "vendor_normalized": "acmeinc",
+        "issue_date_from": date(2025, 1, 15),
+        "issue_date_to": date(2025, 7, 14),
+        "minimum_total": Decimal("95.00"),
+        "maximum_total": Decimal("105.00"),
+        "currency": "usd",
+    }
+
+
+def test_duplicate_search_bounds_skip_incomplete_fields_and_validate_window():
+    assert duplicate_search_bounds(
+        {"vendorName": field("Acme"), "total": field("100.00")}
+    ) is None
+
+    try:
+        duplicate_search_bounds({}, window_days=120)
+    except ValueError as error:
+        assert "30 and 90" in str(error)
+    else:
+        raise AssertionError("An out-of-range duplicate window must fail.")

@@ -6,7 +6,12 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from assessment import RiskPolicy, assess_invoice, document_fingerprint
+from assessment import (
+    RiskPolicy,
+    assess_invoice,
+    document_fingerprint,
+    duplicate_search_bounds,
+)
 from invoiceiq_processor import OCRProcessor, extract_invoice_fields
 
 logger = logging.getLogger(__name__)
@@ -27,12 +32,14 @@ class InvoiceProcessingWorker:
         processor: OCRProcessor | None = None,
         poll_interval: float = 1.0,
         risk_policy: RiskPolicy | None = None,
+        duplicate_window_days: int = 90,
     ) -> None:
         self.repository = repository
         self.storage = storage
         self.processor = processor or OCRProcessor()
         self.poll_interval = poll_interval
         self.risk_policy = risk_policy or RiskPolicy()
+        self.duplicate_window_days = duplicate_window_days
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -70,11 +77,25 @@ class InvoiceProcessingWorker:
             fingerprint = document_fingerprint(
                 "\n".join(page.text for page in result.pages)
             )
+            organization_id = invoice.get("organizationId")
+            search_bounds = duplicate_search_bounds(
+                fields,
+                window_days=self.duplicate_window_days,
+            )
+            candidates = (
+                self.repository.find_duplicate_candidates(
+                    organization_id=organization_id,
+                    exclude_invoice_id=invoice_id,
+                    **search_bounds,
+                )
+                if organization_id and search_bounds
+                else []
+            )
             assessment = assess_invoice(
                 invoice_id,
                 fields,
                 fingerprint,
-                self.repository.find_recent(limit=500),
+                candidates,
                 self.risk_policy,
             )
             completed_at = utc_now()

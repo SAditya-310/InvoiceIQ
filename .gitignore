@@ -3,7 +3,9 @@
 **/.env
 **/.env.*
 !**/.env.example
+backend/data/
 api/data/
+web/dist/
 __pycache__/
 .pytest_cache/
 *.py[cod]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from typing import Any
@@ -53,6 +54,33 @@ def _decimal(value: str | None) -> Decimal | None:
         return Decimal(value)
     except InvalidOperation:
         return None
+
+
+def duplicate_search_bounds(
+    fields: dict[str, Any],
+    window_days: int = 90,
+) -> dict[str, Any] | None:
+    if not 30 <= window_days <= 90:
+        raise ValueError("Duplicate-search window must be between 30 and 90 days.")
+    vendor = _normalized(_value(fields, "vendorName"))[:255]
+    raw_date = _value(fields, "issueDate")
+    total = _decimal(_value(fields, "total"))
+    if not vendor or not raw_date or total is None:
+        return None
+    try:
+        issue_date = date.fromisoformat(raw_date)
+    except ValueError:
+        return None
+    tolerance = abs(total) * Decimal("0.05")
+    currency = _normalized(_value(fields, "currency"))
+    return {
+        "vendor_normalized": vendor,
+        "issue_date_from": issue_date - timedelta(days=window_days),
+        "issue_date_to": issue_date + timedelta(days=window_days),
+        "minimum_total": total - tolerance,
+        "maximum_total": total + tolerance,
+        "currency": currency or None,
+    }
 
 
 def _similarity(left: str | None, right: str | None) -> float | None:
