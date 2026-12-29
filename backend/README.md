@@ -61,6 +61,8 @@ risk-assessment details; indexed columns hold organization, file hash,
 normalized vendor, invoice date, total, currency, and processing state. The
 initial schema is created with SQLAlchemy metadata; schema upgrades should be
 handled with a reviewed migration rather than destructive table recreation.
+The additive `invoice_pipeline_stages` table records per-invoice stage status
+and elapsed time; it is created automatically alongside the existing tables.
 
 This is a **fresh database setup**: the application no longer connects to
 MongoDB and does not migrate, modify, or delete any MongoDB data. Existing
@@ -74,15 +76,29 @@ files are not deleted.
   raw uploaded bytes and rejects a same-organization match with HTTP 409.
   A unique `(organization_id, file_sha256)` index also protects against
   simultaneous identical uploads.
-- After OCR, the worker queries indexed MySQL columns for completed invoices
-  from the same organization and normalized vendor, within the configured
-  invoice-date window and ±5% of the total. Currency is also matched when
-  present. The result is capped at 20 candidates before the existing
-  similarity/risk scoring runs; it never loads the invoice history for
-  comparison.
+- After OCR extracts the vendor, invoice number, issue date, total, and
+  currency, duplicate candidate search proceeds as follows:
+  1. Restrict candidates to completed invoices in the same organization, with
+     the same normalized vendor and an issue date within the configured window.
+  2. Search for the same normalized invoice number. This path does not require
+     the totals to match.
+  3. Independently search for additional candidates whose totals are within
+     ±5%; currency is also matched on this amount-based path when available.
+  4. Prioritize invoice-number matches and combine both result sets, capped at
+     20 candidates. The worker uses indexed MySQL columns to narrow the search
+     and never loads the full invoice history.
+- The candidate rule is therefore: same organization **and** normalized
+  vendor **and** date window **and** (same invoice number **or** total within
+  ±5%). The ±5% rule is not applied to a same-invoice-number match. An
+  amount-based candidate is not automatically a duplicate; later scoring
+  compares vendor, identifier, amount/currency, and document-text similarity.
+  A matching invoice number with a matching vendor adds 70 risk points;
+  non-identifier duplicate signals add 45. A subtotal/tax/total mismatch can
+  add 25 points. The score is a review signal, not a fraud probability.
 - `INVOICE_DUPLICATE_WINDOW_DAYS` sets the date window in days (default `90`;
-  allowed range `30`–`90`). If vendor, issue date, or total is missing, the
-  bounded candidate search is skipped rather than scanning history.
+  allowed range `30`–`90`). Vendor and issue date are required. If total is
+  missing, invoice-number search can still run; if both total and invoice
+  number are missing, candidate search is skipped rather than scanning history.
 
 ## Runtime configuration
 
@@ -116,13 +132,23 @@ account per organization; member invitations are not implemented.
 - `POST /auth/logout` — revoke the current session.
 - `POST /invoices` — upload a document and queue extraction (authentication required).
 - `GET /invoices` — list the latest 500 invoices in the current organization.
+- `DELETE /invoices` — permanently clear the current organization’s invoices and
+  uploaded files; processing invoices must finish first.
 - `GET /invoices/{invoiceId}` — fetch an invoice and extraction result.
+- `GET /invoices/{invoiceId}/pipeline` — read upload and processing stage
+  timings for the current organization.
 - `PATCH /invoices/{invoiceId}/review` — save reviewer corrections with an
   expected revision and audit events.
 - `PATCH /invoices/{invoiceId}/resolution` — permanently resolve an invoice
   with risk score above 10; it cannot be reopened.
 - `GET /invoices/{invoiceId}/events` — read audit history.
 - `GET /health` — service readiness.
+
+The Upload & Results page polls pipeline timings while an invoice is queued or
+processing, displaying completed durations and a live elapsed time for the
+active stage. Timings include upload validation/hash checking, file storage,
+database queueing, worker queue wait, OCR/field extraction, duplicate-candidate
+lookup, and risk assessment.
 
 Interactive API documentation is available at `http://localhost:8000/docs`.
 

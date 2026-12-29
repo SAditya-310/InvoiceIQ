@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +26,7 @@ from mysql_database import create_mysql_engine, initialize_database
 from mysql_repository import (
     DuplicateEmailError,
     DuplicateInvoiceFileError,
+    InvoicesProcessingError,
     MySQLAuthRepository,
     MySQLInvoiceRepository,
 )
@@ -384,7 +386,7 @@ def create_app(
         allow_origins=[
             os.environ.get("WEB_ORIGIN", "http://localhost:5173"),
         ],
-        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type"],
         allow_credentials=True,
     )
@@ -528,12 +530,46 @@ def create_app(
         )
         return {"invoices": [public_invoice(invoice) for invoice in invoices]}
 
+    @app.delete("/invoices")
+    def delete_all_invoices(
+        request: Request,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        try:
+            storage_keys = request.app.state.repository.delete_all(
+                user["organizationId"]
+            )
+        except InvoicesProcessingError as error:
+            raise ApiError(
+                409,
+                "INVOICES_PROCESSING",
+                str(error),
+            ) from error
+
+        cleanup_failures = 0
+        for storage_key in storage_keys:
+            try:
+                request.app.state.storage.remove(storage_key)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                logger.exception(
+                    "Could not remove an uploaded file after clearing invoices"
+                )
+                cleanup_failures += 1
+        return {
+            "deletedCount": len(storage_keys),
+            "storageCleanupFailures": cleanup_failures,
+        }
+
     @app.post("/invoices", status_code=202)
     def upload_invoice(
         request: Request,
         file: UploadFile = File(...),
         user: dict[str, Any] = Depends(current_user),
     ) -> dict[str, Any]:
+        validation_started_at = datetime.now(timezone.utc)
+        validation_started = time.perf_counter()
         data = file.file.read(max_upload_bytes + 1)
         filename, content_type, extension = _validate_upload(
             file, data, max_upload_bytes
@@ -550,7 +586,16 @@ def create_app(
                 "This exact invoice file has already been uploaded to your workspace.",
                 details={"invoice": public_invoice(existing)},
             )
+        validation_completed_at = datetime.now(timezone.utc)
+        validation_duration_ms = int(
+            (time.perf_counter() - validation_started) * 1000
+        )
+
+        storage_started_at = datetime.now(timezone.utc)
+        storage_started = time.perf_counter()
         storage_key = request.app.state.storage.save(data, extension)
+        storage_completed_at = datetime.now(timezone.utc)
+        storage_duration_ms = int((time.perf_counter() - storage_started) * 1000)
         now = datetime.now(timezone.utc)
         invoice_id = str(uuid4())
         invoice = {
@@ -573,6 +618,64 @@ def create_app(
                 "error": None,
             },
             "fields": empty_fields(),
+            "pipelineStages": [
+                {
+                    "key": "upload_validation",
+                    "name": "Upload validation and duplicate check",
+                    "status": "completed",
+                    "startedAt": validation_started_at,
+                    "completedAt": validation_completed_at,
+                    "durationMs": validation_duration_ms,
+                },
+                {
+                    "key": "file_storage",
+                    "name": "File storage",
+                    "status": "completed",
+                    "startedAt": storage_started_at,
+                    "completedAt": storage_completed_at,
+                    "durationMs": storage_duration_ms,
+                },
+                {
+                    "key": "database_queue",
+                    "name": "Database queue record",
+                    "status": "pending",
+                    "startedAt": None,
+                    "completedAt": None,
+                    "durationMs": None,
+                },
+                {
+                    "key": "worker_queue",
+                    "name": "Worker queue wait",
+                    "status": "running",
+                    "startedAt": now,
+                    "completedAt": None,
+                    "durationMs": None,
+                },
+                {
+                    "key": "ocr_extraction",
+                    "name": "OCR and field extraction",
+                    "status": "pending",
+                    "startedAt": None,
+                    "completedAt": None,
+                    "durationMs": None,
+                },
+                {
+                    "key": "duplicate_candidate_lookup",
+                    "name": "Duplicate candidate lookup",
+                    "status": "pending",
+                    "startedAt": None,
+                    "completedAt": None,
+                    "durationMs": None,
+                },
+                {
+                    "key": "risk_assessment",
+                    "name": "Risk assessment",
+                    "status": "pending",
+                    "startedAt": None,
+                    "completedAt": None,
+                    "durationMs": None,
+                },
+            ],
             "auditEvents": [
                 {
                     "id": str(uuid4()),
@@ -628,6 +731,20 @@ def create_app(
         if not invoice:
             raise ApiError(404, "INVOICE_NOT_FOUND", "Invoice not found.")
         return public_invoice(invoice)
+
+    @app.get("/invoices/{invoice_id}/pipeline")
+    def get_invoice_pipeline(
+        invoice_id: str,
+        request: Request,
+        user: dict[str, Any] = Depends(current_user),
+    ) -> dict[str, Any]:
+        stages = request.app.state.repository.find_pipeline_stages(
+            invoice_id,
+            organization_id=user["organizationId"],
+        )
+        if stages is None:
+            raise ApiError(404, "INVOICE_NOT_FOUND", "Invoice not found.")
+        return {"stages": stages}
 
     @app.patch("/invoices/{invoice_id}/review")
     def update_review(
@@ -822,8 +939,5 @@ def create_app(
         return public_invoice(
             repo.find_by_id(invoice_id, organization_id=organization_id)
         )
-
     return app
-
-
 app = create_app()

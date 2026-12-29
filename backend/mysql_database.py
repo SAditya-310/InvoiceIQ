@@ -146,6 +146,23 @@ audit_events = Table(
     Index("ix_audit_invoice_occurred", "invoice_id", "occurred_at"),
 )
 
+invoice_pipeline_stages = Table(
+    "invoice_pipeline_stages",
+    metadata,
+    Column(
+        "invoice_id",
+        CHAR(36),
+        ForeignKey("invoices.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("stage_key", String(40), primary_key=True),
+    Column("stage_name", String(80), nullable=False),
+    Column("status", String(12), nullable=False),
+    Column("started_at", DateTime()),
+    Column("completed_at", DateTime()),
+    Column("duration_ms", Integer),
+)
+
 
 def create_mysql_engine(url: str) -> Engine:
     return create_engine(url, pool_pre_ping=True)

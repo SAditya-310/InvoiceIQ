@@ -8,7 +8,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import SQLAlchemyError
 
 from main import create_app, default_upload_directory
-from mysql_repository import DuplicateEmailError, DuplicateInvoiceFileError
+from mysql_repository import (
+    DuplicateEmailError,
+    DuplicateInvoiceFileError,
+    InvoicesProcessingError,
+)
 from storage import LocalFileStorage
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nvalid-test-png"
@@ -41,7 +45,89 @@ class MemoryRepository:
             file_sha256,
         ):
             raise DuplicateInvoiceFileError("duplicate file")
-        self.invoices[invoice["_id"]] = deepcopy(invoice)
+        stored = deepcopy(invoice)
+        for stage in stored.get("pipelineStages", []):
+            if stage["key"] == "database_queue":
+                queued_at = stored["processingJob"]["queuedAt"]
+                stage.update(
+                    status="completed",
+                    startedAt=queued_at,
+                    completedAt=queued_at,
+                    durationMs=0,
+                )
+        self.invoices[invoice["_id"]] = stored
+
+    def delete_all(self, organization_id):
+        owned = [
+            invoice
+            for invoice in self.invoices.values()
+            if invoice.get("organizationId") == organization_id
+        ]
+        if any(
+            invoice.get("processingJob", {}).get("status") == "processing"
+            for invoice in owned
+        ):
+            raise InvoicesProcessingError("Wait for invoice processing to finish.")
+        storage_keys = [
+            invoice.get("document", {}).get("storageKey")
+            for invoice in owned
+            if invoice.get("document", {}).get("storageKey")
+        ]
+        for invoice in owned:
+            self.invoices.pop(invoice["_id"])
+        return storage_keys
+
+    def find_pipeline_stages(self, invoice_id, organization_id):
+        invoice = self.invoices.get(invoice_id)
+        if not invoice or invoice.get("organizationId") != organization_id:
+            return None
+        return deepcopy(invoice.get("pipelineStages", []))
+
+    def _finish_worker_queue(self, invoice, started_at):
+        stage = next(
+            (
+                item
+                for item in invoice.get("pipelineStages", [])
+                if item["key"] == "worker_queue"
+            ),
+            None,
+        )
+        if stage:
+            queued_at = stage["startedAt"]
+            stage.update(
+                status="completed",
+                completedAt=started_at,
+                durationMs=max(
+                    0,
+                    int((started_at - queued_at).total_seconds() * 1000),
+                ),
+            )
+
+    def set_pipeline_stage(self, invoice_id, stage_key, status, occurred_at):
+        invoice = self.invoices[invoice_id]
+        stage = next(
+            item for item in invoice["pipelineStages"] if item["key"] == stage_key
+        )
+        if status == "running":
+            stage.update(
+                status=status,
+                startedAt=occurred_at,
+                completedAt=None,
+                durationMs=None,
+            )
+        else:
+            started_at = stage.get("startedAt")
+            duration_ms = (
+                max(0, int((occurred_at - started_at).total_seconds() * 1000))
+                if started_at
+                else 0
+            )
+            stage.update(
+                status=status,
+                startedAt=started_at or occurred_at,
+                completedAt=occurred_at,
+                durationMs=duration_ms,
+            )
 
     def find_by_file_hash(self, organization_id, file_sha256):
         return next(
@@ -107,6 +193,15 @@ class MemoryRepository:
             ):
                 candidates.append(deepcopy(invoice))
         return candidates[: criteria.get("limit", 20)]
+
+    def claim_processing(self, invoice, started_at):
+        stored = self.invoices[invoice["_id"]]
+        if stored["processingJob"]["status"] != "queued":
+            return False
+        stored["processingJob"]["status"] = "processing"
+        stored["status"] = "processing"
+        self._finish_worker_queue(stored, started_at)
+        return True
 
     def find_events(self, invoice_id, organization_id=None):
         invoice = self.find_by_id(invoice_id, organization_id)
@@ -253,6 +348,39 @@ def test_upload_lists_invoice_and_keeps_storage_key_private(client):
     listed = test_client.get("/invoices").json()["invoices"]
     assert [item["id"] for item in listed] == [invoice["id"]]
 
+    pipeline = test_client.get(f"/invoices/{invoice['id']}/pipeline")
+    assert pipeline.status_code == 200
+    assert [stage["key"] for stage in pipeline.json()["stages"]] == [
+        "upload_validation",
+        "file_storage",
+        "database_queue",
+        "worker_queue",
+        "ocr_extraction",
+        "duplicate_candidate_lookup",
+        "risk_assessment",
+    ]
+    assert pipeline.json()["stages"][2]["status"] == "completed"
+    assert pipeline.json()["stages"][3]["status"] == "running"
+
+
+def test_clear_invoices_delete_preflight_is_allowed_by_cors(client):
+    test_client, _ = client
+
+    response = test_client.options(
+        "/invoices",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "DELETE",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == (
+        "http://localhost:5173"
+    )
+    assert "DELETE" in response.headers["access-control-allow-methods"]
+
 
 def test_identical_file_reupload_is_rejected_before_saving_another_copy(
     client, tmp_path
@@ -275,6 +403,78 @@ def test_identical_file_reupload_is_rejected_before_saving_another_copy(
     assert "storageKey" not in duplicate["details"]["invoice"]["document"]
     assert len(repository.invoices) == 1
     assert len(list((tmp_path / "uploads").iterdir())) == 1
+
+
+def test_clear_all_invoices_only_deletes_current_workspace_and_files(
+    client, tmp_path
+):
+    test_client, repository = client
+    first = test_client.post(
+        "/invoices",
+        files={"file": ("first.png", PNG_BYTES, "image/png")},
+    ).json()
+    first_key = repository.invoices[first["id"]]["document"]["storageKey"]
+
+    other_signup = test_client.post(
+        "/auth/signup",
+        json={
+            "name": "Other Reviewer",
+            "email": "other-clear@example.com",
+            "organizationName": "Other Organization",
+            "password": "different-pass-456",
+        },
+    )
+    assert other_signup.status_code == 201
+    second = test_client.post(
+        "/invoices",
+        files={"file": ("second.png", PNG_BYTES + b"other", "image/png")},
+    ).json()
+    second_key = repository.invoices[second["id"]]["document"]["storageKey"]
+
+    assert test_client.post(
+        "/auth/login",
+        json={
+            "email": "reviewer@example.com",
+            "password": "correct-horse-73",
+        },
+    ).status_code == 200
+    response = test_client.delete("/invoices")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "deletedCount": 1,
+        "storageCleanupFailures": 0,
+    }
+    assert test_client.get("/invoices").json()["invoices"] == []
+    assert repository.find_by_id(first["id"]) is None
+    assert repository.find_by_id(second["id"]) is not None
+    assert not (tmp_path / "uploads" / first_key).exists()
+    assert (tmp_path / "uploads" / second_key).exists()
+    assert test_client.post(
+        "/auth/login",
+        json={
+            "email": "other-clear@example.com",
+            "password": "different-pass-456",
+        },
+    ).status_code == 200
+    assert [
+        item["id"] for item in test_client.get("/invoices").json()["invoices"]
+    ] == [second["id"]]
+
+
+def test_clear_all_invoices_refuses_while_processing(client):
+    test_client, repository = client
+    invoice = test_client.post(
+        "/invoices",
+        files={"file": ("invoice.png", PNG_BYTES, "image/png")},
+    ).json()
+    repository.invoices[invoice["id"]]["processingJob"]["status"] = "processing"
+
+    response = test_client.delete("/invoices")
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "INVOICES_PROCESSING"
+    assert repository.find_by_id(invoice["id"]) is not None
 
 
 def test_invoice_list_includes_matches_beyond_the_previous_100_limit(client):
@@ -563,9 +763,12 @@ def test_invoice_routes_require_a_valid_session(client):
     test_client.cookies.clear()
 
     response = test_client.get("/invoices")
+    clear_response = test_client.delete("/invoices")
 
     assert response.status_code == 401
     assert response.json()["code"] == "AUTH_REQUIRED"
+    assert clear_response.status_code == 401
+    assert clear_response.json()["code"] == "AUTH_REQUIRED"
 
 
 def test_invoice_history_is_isolated_by_organization(client):
@@ -589,6 +792,9 @@ def test_invoice_history_is_isolated_by_organization(client):
     assert test_client.get(f"/invoices/{invoice['id']}").status_code == 404
     assert (
         test_client.get(f"/invoices/{invoice['id']}/events").status_code == 404
+    )
+    assert (
+        test_client.get(f"/invoices/{invoice['id']}/pipeline").status_code == 404
     )
     cross_organization_resolution = test_client.patch(
         f"/invoices/{invoice['id']}/resolution",

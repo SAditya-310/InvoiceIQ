@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import and_, delete, insert, select, update
+from sqlalchemy import and_, delete, func, insert, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
 from mysql_database import (
     audit_events,
+    invoice_pipeline_stages,
     invoices,
     mysql_datetime,
     organizations,
@@ -22,9 +25,22 @@ from mysql_database import (
 
 logger = logging.getLogger(__name__)
 MAX_DUPLICATE_CANDIDATES = 20
+PIPELINE_STAGE_ORDER = (
+    "upload_validation",
+    "file_storage",
+    "database_queue",
+    "worker_queue",
+    "ocr_extraction",
+    "duplicate_candidate_lookup",
+    "risk_assessment",
+)
 
 
 class DuplicateInvoiceFileError(Exception):
+    pass
+
+
+class InvoicesProcessingError(Exception):
     pass
 
 
@@ -50,10 +66,12 @@ def _normalized_vendor(fields: dict[str, Any]) -> str | None:
     value = _field_value(fields, "vendorName")
     if value is None:
         return None
-    import re
-
     normalized = "".join(re.findall(r"[a-z0-9]+", str(value).casefold()))
     return normalized[:255] or None
+
+
+def _normalized_invoice_number(value: str) -> str:
+    return "".join(re.findall(r"[a-z0-9]+", value.casefold()))
 
 
 def _indexed_fields(fields: dict[str, Any]) -> dict[str, Any]:
@@ -162,6 +180,8 @@ class MySQLInvoiceRepository:
         values = self._base_values(invoice)
         try:
             with self.engine.begin() as connection:
+                queue_started_at = datetime.now(timezone.utc)
+                queue_started = time.perf_counter()
                 connection.execute(insert(invoices).values(**values))
                 events = invoice.get("auditEvents", [])
                 if events:
@@ -169,6 +189,36 @@ class MySQLInvoiceRepository:
                         insert(audit_events),
                         [_event_values(event) for event in events],
                     )
+                queue_completed_at = datetime.now(timezone.utc)
+                queue_duration_ms = int(
+                    (time.perf_counter() - queue_started) * 1000
+                )
+                stages = invoice.get("pipelineStages", [])
+                stage_values = []
+                for stage in stages:
+                    if stage["key"] == "database_queue":
+                        stage = {
+                            **stage,
+                            "status": "completed",
+                            "startedAt": queue_started_at,
+                            "completedAt": queue_completed_at,
+                            "durationMs": queue_duration_ms,
+                        }
+                    stage_values.append(
+                        {
+                            "invoice_id": invoice["_id"],
+                            "stage_key": stage["key"],
+                            "stage_name": stage["name"],
+                            "status": stage["status"],
+                            "started_at": mysql_datetime(stage.get("startedAt")),
+                            "completed_at": mysql_datetime(
+                                stage.get("completedAt")
+                            ),
+                            "duration_ms": stage.get("durationMs"),
+                        }
+                    )
+                if stage_values:
+                    connection.execute(insert(invoice_pipeline_stages), stage_values)
         except IntegrityError as error:
             detail = str(error.orig)
             if (
@@ -179,6 +229,110 @@ class MySQLInvoiceRepository:
                     "This exact file is already uploaded to the organization."
                 ) from error
             raise
+
+    def find_pipeline_stages(
+        self, invoice_id: str, organization_id: str
+    ) -> list[dict[str, Any]] | None:
+        statement = (
+            select(invoice_pipeline_stages)
+            .select_from(
+                invoice_pipeline_stages.join(
+                    invoices,
+                    invoice_pipeline_stages.c.invoice_id == invoices.c.id,
+                )
+            )
+            .where(
+                invoice_pipeline_stages.c.invoice_id == invoice_id,
+                invoices.c.organization_id == organization_id,
+            )
+        )
+        invoice_query = select(invoices.c.id).where(
+            invoices.c.id == invoice_id,
+            invoices.c.organization_id == organization_id,
+        )
+        with self.engine.connect() as connection:
+            if connection.execute(invoice_query).first() is None:
+                return None
+            rows = connection.execute(statement).all()
+        results = [
+            {
+                "key": row.stage_key,
+                "name": row.stage_name,
+                "status": row.status,
+                "startedAt": utc_datetime(row.started_at),
+                "completedAt": utc_datetime(row.completed_at),
+                "durationMs": row.duration_ms,
+            }
+            for row in rows
+        ]
+        stage_ranks = {
+            stage_key: stage_index
+            for stage_index, stage_key in enumerate(PIPELINE_STAGE_ORDER)
+        }
+        return sorted(
+            results,
+            key=lambda stage: stage_ranks.get(
+                stage["key"],
+                len(PIPELINE_STAGE_ORDER),
+            ),
+        )
+
+    def set_pipeline_stage(
+        self,
+        invoice_id: str,
+        stage_key: str,
+        status: str,
+        occurred_at: datetime,
+    ) -> None:
+        if status not in {"running", "completed", "failed", "skipped"}:
+            raise ValueError(f"Unsupported pipeline stage status: {status}")
+
+        with self.engine.begin() as connection:
+            query = select(invoice_pipeline_stages).where(
+                invoice_pipeline_stages.c.invoice_id == invoice_id,
+                invoice_pipeline_stages.c.stage_key == stage_key,
+            )
+            stage = connection.execute(query).first()
+            if stage is None:
+                raise ValueError(
+                    f"Pipeline stage {stage_key} is missing for invoice {invoice_id}."
+                )
+
+            values: dict[str, Any] = {"status": status}
+            if status == "running":
+                values.update(
+                    started_at=mysql_datetime(occurred_at),
+                    completed_at=None,
+                    duration_ms=None,
+                )
+            elif status == "skipped":
+                values.update(
+                    started_at=mysql_datetime(occurred_at),
+                    completed_at=mysql_datetime(occurred_at),
+                    duration_ms=0,
+                )
+            else:
+                started_at = utc_datetime(stage.started_at)
+                if started_at is None:
+                    raise ValueError(
+                        f"Pipeline stage {stage_key} has not been started."
+                    )
+                duration_ms = max(
+                    0,
+                    int((occurred_at - started_at).total_seconds() * 1000),
+                )
+                values.update(
+                    completed_at=mysql_datetime(occurred_at),
+                    duration_ms=duration_ms,
+                )
+            connection.execute(
+                update(invoice_pipeline_stages)
+                .where(
+                    invoice_pipeline_stages.c.invoice_id == invoice_id,
+                    invoice_pipeline_stages.c.stage_key == stage_key,
+                )
+                .values(**values)
+            )
 
     def find_by_file_hash(
         self, organization_id: str, file_sha256: str
@@ -215,6 +369,46 @@ class MySQLInvoiceRepository:
             rows = connection.execute(statement).all()
         return [_invoice_from_row(row) for row in rows]
 
+    def delete_all(self, organization_id: str) -> list[str]:
+        invoice_query = select(
+            invoices.c.id,
+            invoices.c.storage_key,
+            invoices.c.processing_status,
+        ).where(invoices.c.organization_id == organization_id)
+        with self.engine.begin() as connection:
+            owned_invoices = connection.execute(
+                invoice_query.with_for_update()
+            ).all()
+            if any(
+                row.processing_status == "processing"
+                for row in owned_invoices
+            ):
+                raise InvoicesProcessingError(
+                    "Wait for invoice processing to finish before clearing the list."
+                )
+            if not owned_invoices:
+                return []
+
+            owned_invoice_ids = select(invoices.c.id).where(
+                invoices.c.organization_id == organization_id
+            )
+            connection.execute(
+                delete(audit_events).where(
+                    audit_events.c.invoice_id.in_(owned_invoice_ids)
+                )
+            )
+            connection.execute(
+                delete(invoice_pipeline_stages).where(
+                    invoice_pipeline_stages.c.invoice_id.in_(owned_invoice_ids)
+                )
+            )
+            connection.execute(
+                delete(invoices).where(
+                    invoices.c.organization_id == organization_id
+                )
+            )
+        return [row.storage_key for row in owned_invoices]
+
     def find_duplicate_candidates(
         self,
         organization_id: str,
@@ -222,27 +416,70 @@ class MySQLInvoiceRepository:
         vendor_normalized: str,
         issue_date_from: date,
         issue_date_to: date,
-        minimum_total: Decimal,
-        maximum_total: Decimal,
+        minimum_total: Decimal | None,
+        maximum_total: Decimal | None,
         currency: str | None = None,
+        invoice_number: str | None = None,
         limit: int = MAX_DUPLICATE_CANDIDATES,
     ) -> list[dict[str, Any]]:
-        statement = select(invoices).where(
+        candidate_limit = min(max(limit, 1), MAX_DUPLICATE_CANDIDATES)
+        common_conditions = (
             invoices.c.organization_id == organization_id,
             invoices.c.id != exclude_invoice_id,
             invoices.c.vendor_normalized == vendor_normalized,
             invoices.c.issue_date.between(issue_date_from, issue_date_to),
-            invoices.c.total_amount.between(minimum_total, maximum_total),
             invoices.c.processing_status == "completed",
         )
-        if currency:
-            statement = statement.where(invoices.c.currency == currency.upper())
-        statement = statement.order_by(invoices.c.issue_date.desc()).limit(
-            min(max(limit, 1), MAX_DUPLICATE_CANDIDATES)
-        )
         with self.engine.connect() as connection:
-            rows = connection.execute(statement).all()
-        return [_invoice_from_row(row) for row in rows]
+            identifier_rows = []
+            if invoice_number:
+                normalized_column = func.lower(
+                    invoices.c.fields["invoiceNumber"]["value"].as_string()
+                )
+                for punctuation in ("-", " ", "_", "/", ".", "#", ":", "\t"):
+                    normalized_column = func.replace(
+                        normalized_column,
+                        punctuation,
+                        "",
+                    )
+                identifier_statement = (
+                    select(invoices)
+                    .where(
+                        *common_conditions,
+                        normalized_column == _normalized_invoice_number(invoice_number),
+                    )
+                    .order_by(invoices.c.issue_date.desc())
+                    .limit(candidate_limit)
+                )
+                identifier_rows = connection.execute(
+                    identifier_statement
+                ).all()
+
+            candidate_rows = list(identifier_rows)
+            remaining = candidate_limit - len(candidate_rows)
+            if remaining and minimum_total is not None and maximum_total is not None:
+                amount_conditions = [
+                    *common_conditions,
+                    invoices.c.total_amount.between(minimum_total, maximum_total),
+                ]
+                if currency:
+                    amount_conditions.append(
+                        invoices.c.currency == currency.upper()
+                    )
+                if identifier_rows:
+                    amount_conditions.append(
+                        invoices.c.id.notin_([row.id for row in identifier_rows])
+                    )
+                amount_statement = (
+                    select(invoices)
+                    .where(*amount_conditions)
+                    .order_by(invoices.c.issue_date.desc())
+                    .limit(remaining)
+                )
+                candidate_rows.extend(
+                    connection.execute(amount_statement).all()
+                )
+        return [_invoice_from_row(row) for row in candidate_rows]
 
     def find_events(
         self, invoice_id: str, organization_id: str | None = None
@@ -396,6 +633,31 @@ class MySQLInvoiceRepository:
                     revision=invoices.c.revision + 1,
                 )
             )
+            if result.rowcount == 1:
+                queue_stage = connection.execute(
+                    select(invoice_pipeline_stages).where(
+                        invoice_pipeline_stages.c.invoice_id == invoice["_id"],
+                        invoice_pipeline_stages.c.stage_key == "worker_queue",
+                    )
+                ).first()
+                if queue_stage and queue_stage.started_at is not None:
+                    queued_at = utc_datetime(queue_stage.started_at)
+                    duration_ms = max(
+                        0,
+                        int((started_at - queued_at).total_seconds() * 1000),
+                    )
+                    connection.execute(
+                        update(invoice_pipeline_stages)
+                        .where(
+                            invoice_pipeline_stages.c.invoice_id == invoice["_id"],
+                            invoice_pipeline_stages.c.stage_key == "worker_queue",
+                        )
+                        .values(
+                            status="completed",
+                            completed_at=mysql_datetime(started_at),
+                            duration_ms=duration_ms,
+                        )
+                    )
         return result.rowcount == 1
 
     def complete_processing(

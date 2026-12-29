@@ -65,22 +65,29 @@ def duplicate_search_bounds(
     vendor = _normalized(_value(fields, "vendorName"))[:255]
     raw_date = _value(fields, "issueDate")
     total = _decimal(_value(fields, "total"))
-    if not vendor or not raw_date or total is None:
+    invoice_number = _value(fields, "invoiceNumber")
+    if not vendor or not raw_date or (total is None and not invoice_number):
         return None
     try:
         issue_date = date.fromisoformat(raw_date)
     except ValueError:
         return None
-    tolerance = abs(total) * Decimal("0.05")
     currency = _normalized(_value(fields, "currency"))
-    return {
+    bounds = {
         "vendor_normalized": vendor,
         "issue_date_from": issue_date - timedelta(days=window_days),
         "issue_date_to": issue_date + timedelta(days=window_days),
-        "minimum_total": total - tolerance,
-        "maximum_total": total + tolerance,
+        "minimum_total": None,
+        "maximum_total": None,
         "currency": currency or None,
     }
+    if total is not None:
+        tolerance = abs(total) * Decimal("0.05")
+        bounds["minimum_total"] = total - tolerance
+        bounds["maximum_total"] = total + tolerance
+    if invoice_number:
+        bounds["invoice_number"] = invoice_number
+    return bounds
 
 
 def _similarity(left: str | None, right: str | None) -> float | None:

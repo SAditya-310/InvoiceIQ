@@ -31,7 +31,7 @@ CURRENCY_CODES = {
 }
 LABELS = {
     "invoiceNumber": re.compile(
-        r"\b(?:invoice\s*(?:number|no\.?|#)|inv\.?\s*(?:no\.?|#))"
+        r"\b(?:invoice\s*(?:number|no\.?|id|#)|inv\.?\s*(?:no\.?|#))"
         r"(?=\s|[:#-]|$)"
         r"\s*[:#-]?\s*",
         re.IGNORECASE,

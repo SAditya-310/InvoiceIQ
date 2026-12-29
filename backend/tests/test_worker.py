@@ -12,9 +12,51 @@ class FakeRepository:
             "processingJob": {"id": "job-1", "status": "queued"},
             "document": {"storageKey": "stored.png"},
             "fields": {},
+            "pipelineStages": [
+                {
+                    "key": key,
+                    "name": key,
+                    "status": "pending",
+                    "startedAt": None,
+                    "completedAt": None,
+                    "durationMs": None,
+                }
+                for key in (
+                    "ocr_extraction",
+                    "duplicate_candidate_lookup",
+                    "risk_assessment",
+                )
+            ],
         }
         self.events = []
         self.duplicate_searches = []
+
+    def set_pipeline_stage(self, invoice_id, stage_key, status, occurred_at):
+        stage = next(
+            item
+            for item in self.invoice["pipelineStages"]
+            if item["key"] == stage_key
+        )
+        if status == "running":
+            stage.update(
+                status=status,
+                startedAt=occurred_at,
+                completedAt=None,
+                durationMs=None,
+            )
+        else:
+            started_at = stage.get("startedAt")
+            duration_ms = (
+                max(0, int((occurred_at - started_at).total_seconds() * 1000))
+                if started_at
+                else 0
+            )
+            stage.update(
+                status=status,
+                startedAt=started_at or occurred_at,
+                completedAt=occurred_at,
+                durationMs=duration_ms,
+            )
 
     def find_duplicate_candidates(self, **criteria):
         self.duplicate_searches.append(criteria)
@@ -93,6 +135,15 @@ def test_worker_extracts_fields_and_moves_invoice_to_review():
     assert repository.invoice["riskAssessment"]["signals"] == []
     assert repository.events[0]["action"] == "extraction_completed"
     assert repository.duplicate_searches == []
+    stages = {
+        stage["key"]: stage["status"]
+        for stage in repository.invoice["pipelineStages"]
+    }
+    assert stages == {
+        "ocr_extraction": "completed",
+        "duplicate_candidate_lookup": "skipped",
+        "risk_assessment": "completed",
+    }
 
 
 def test_worker_records_failure_without_exposing_exception_details():
@@ -112,3 +163,4 @@ def test_worker_records_failure_without_exposing_exception_details():
     assert repository.invoice["processingJob"]["status"] == "failed"
     assert "internal detail" not in repository.invoice["processingJob"]["error"]
     assert repository.events[0]["action"] == "extraction_failed"
+    assert repository.invoice["pipelineStages"][0]["status"] == "failed"

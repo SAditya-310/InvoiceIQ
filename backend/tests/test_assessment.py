@@ -178,6 +178,17 @@ def test_duplicate_search_bounds_skip_incomplete_fields_and_validate_window():
     assert duplicate_search_bounds(
         {"vendorName": field("Acme"), "total": field("100.00")}
     ) is None
+    identifier_bounds = duplicate_search_bounds(
+        {
+            "vendorName": field("Acme"),
+            "issueDate": field("2025-04-15"),
+            "invoiceNumber": field("INV-001"),
+        }
+    )
+    assert identifier_bounds is not None
+    assert identifier_bounds["invoice_number"] == "INV-001"
+    assert identifier_bounds["minimum_total"] is None
+    assert identifier_bounds["maximum_total"] is None
 
     try:
         duplicate_search_bounds({}, window_days=120)

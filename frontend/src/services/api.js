@@ -70,8 +70,16 @@ export function getInvoices() {
   return request("/invoices");
 }
 
+export function clearInvoices() {
+  return request("/invoices", { method: "DELETE" });
+}
+
 export function getInvoiceEvents(invoiceId) {
   return request(`/invoices/${encodeURIComponent(invoiceId)}/events`);
+}
+
+export function getInvoicePipeline(invoiceId) {
+  return request(`/invoices/${encodeURIComponent(invoiceId)}/pipeline`);
 }
 
 export function uploadInvoice(file) {

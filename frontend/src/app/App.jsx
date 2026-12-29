@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  clearInvoices,
   getCurrentUser,
   getInvoiceEvents,
+  getInvoicePipeline,
   getInvoices,
   resolveInvoice,
   saveInvoiceReview,
@@ -132,12 +134,15 @@ function App() {
   const [selectedId, setSelectedId] = useState(null);
   const [draft, setDraft] = useState({});
   const [events, setEvents] = useState([]);
+  const [pipelineStages, setPipelineStages] = useState([]);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [loadingInvoices, setLoadingInvoices] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [resolvingInvoiceId, setResolvingInvoiceId] = useState(null);
+  const [clearingInvoices, setClearingInvoices] = useState(false);
+  const [historyNotice, setHistoryNotice] = useState(null);
   const [locatedInvoiceId, setLocatedInvoiceId] = useState(null);
   const [duplicateUpload, setDuplicateUpload] = useState(null);
   const [dragging, setDragging] = useState(false);
@@ -269,6 +274,40 @@ function App() {
       active = false;
     };
   }, [reportAppError, selected?.id, selected?.revision]);
+
+  useEffect(() => {
+    if (!selected) {
+      setPipelineStages([]);
+      return undefined;
+    }
+
+    let active = true;
+    let timeout;
+    setPipelineStages([]);
+    const loadPipeline = async () => {
+      try {
+        const result = await getInvoicePipeline(selected.id);
+        if (!active) return;
+        setPipelineStages(result.stages);
+        const processing = ["queued", "processing"].includes(
+          selected.processingJob?.status,
+        );
+        if (
+          processing ||
+          result.stages.some((stage) => stage.status === "running")
+        ) {
+          timeout = window.setTimeout(loadPipeline, 1000);
+        }
+      } catch (cause) {
+        if (active) reportAppError(cause);
+      }
+    };
+    loadPipeline();
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+    };
+  }, [reportAppError, selected?.id, selected?.processingJob?.status]);
 
   const visibleInvoices = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
@@ -462,6 +501,34 @@ function App() {
     }
   }
 
+  async function handleClearAllInvoices() {
+    setAppError("");
+    setHistoryNotice(null);
+    setClearingInvoices(true);
+    try {
+      const result = await clearInvoices();
+      setInvoices([]);
+      setSelectedId(null);
+      setDraft({});
+      setEvents([]);
+      setPipelineStages([]);
+      setDuplicateUpload(null);
+      setLocatedInvoiceId(null);
+      setQuery("");
+      setFilter("all");
+      setHistoryNotice({
+        warning: result.storageCleanupFailures > 0,
+        message: result.storageCleanupFailures > 0
+          ? `Cleared ${result.deletedCount} invoices, but ${result.storageCleanupFailures} uploaded file(s) could not be removed. Check the backend logs.`
+          : `Cleared ${result.deletedCount} invoices from your workspace.`,
+      });
+    } catch (cause) {
+      reportAppError(cause);
+    } finally {
+      setClearingInvoices(false);
+    }
+  }
+
   function openInvoice(invoice) {
     setSelectedId(typeof invoice === "string" ? invoice : invoice.id);
     navigateTo("upload");
@@ -525,6 +592,7 @@ function App() {
       {activePage === "upload" && (
         <UploadPage
           selected={selected}
+          pipelineStages={pipelineStages}
           draft={draft}
           events={events}
           uploading={uploading}
@@ -554,6 +622,9 @@ function App() {
           locatedInvoiceId={locatedInvoiceId}
           onResolveInvoice={handleResolveInvoice}
           resolvingInvoiceId={resolvingInvoiceId}
+          onClearAllInvoices={handleClearAllInvoices}
+          clearingInvoices={clearingInvoices}
+          historyNotice={historyNotice}
         />
       )}
     </WorkspaceShell>
@@ -841,6 +912,7 @@ function DashboardPage({
 
 function UploadPage({
   selected,
+  pipelineStages,
   draft,
   events,
   uploading,
@@ -900,6 +972,7 @@ function UploadPage({
           onChange={(event) => onUpload(event.target.files?.[0])}
         />
       </section>
+      {selected && <PipelineTimingPanel stages={pipelineStages} />}
       {selected ? (
         <InvoiceReview
           invoice={selected}
@@ -920,6 +993,55 @@ function UploadPage({
       )}
     </>
   );
+}
+
+function PipelineTimingPanel({ stages }) {
+  return (
+    <section className="pipeline-timing" aria-label="Invoice processing timings">
+      <div className="pipeline-timing-heading">
+        <div>
+          <h2>Pipeline timings</h2>
+          <p>Live elapsed time for each upload and processing step.</p>
+        </div>
+        <Icon name="clock" size={18} />
+      </div>
+      {stages.length ? (
+        <ol className="pipeline-stage-list">
+          {stages.map((stage) => {
+            const elapsedMs = stage.status === "running" && stage.startedAt
+              ? Math.max(0, Date.now() - new Date(stage.startedAt).getTime())
+              : stage.durationMs;
+            const statusText = {
+              completed: "Done",
+              failed: "Failed",
+              pending: "Waiting",
+              running: "In progress",
+              skipped: "Skipped",
+            }[stage.status] ?? stage.status;
+            return (
+              <li className="pipeline-stage" key={stage.key}>
+                <span className={`pipeline-stage-indicator ${stage.status}`} />
+                <span className="pipeline-stage-name">{stage.name}</span>
+                <span className={`pipeline-stage-status ${stage.status}`}>
+                  {statusText}
+                </span>
+                <span className="pipeline-stage-duration">
+                  {elapsedMs == null ? "—" : formatElapsedDuration(elapsedMs)}
+                </span>
+              </li>
+            );
+          })}
+        </ol>
+      ) : (
+        <p className="pipeline-timing-loading">Loading pipeline timings…</p>
+      )}
+    </section>
+  );
+}
+
+function formatElapsedDuration(milliseconds) {
+  if (milliseconds < 1000) return `${Math.round(milliseconds)} ms`;
+  return `${(milliseconds / 1000).toFixed(1)} s`;
 }
 
 function DuplicateUploadNotice({ duplicateUpload, onLocateInvoice, onDismiss }) {
@@ -982,7 +1104,12 @@ function HistoryPage({
   locatedInvoiceId,
   onResolveInvoice,
   resolvingInvoiceId,
+  onClearAllInvoices,
+  clearingInvoices,
+  historyNotice,
 }) {
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+
   return (
     <>
       <PageHeading
@@ -1007,8 +1134,24 @@ function HistoryPage({
                 <option value="risk">Risk flagged</option>
               </select>
             </label>
+            <button
+              className="button button-danger-outline"
+              type="button"
+              disabled={total === 0 || clearingInvoices}
+              onClick={() => setConfirmClearOpen(true)}
+            >
+              Clear all invoices
+            </button>
           </div>
         </div>
+        {historyNotice && (
+          <div
+            className={`history-notice ${historyNotice.warning ? "warning" : ""}`}
+            role={historyNotice.warning ? "alert" : "status"}
+          >
+            {historyNotice.message}
+          </div>
+        )}
         <InvoiceTable
           invoices={invoices}
           loading={loading}
@@ -1019,6 +1162,46 @@ function HistoryPage({
           resolvingInvoiceId={resolvingInvoiceId}
         />
       </section>
+      {confirmClearOpen && (
+        <div className="confirm-backdrop">
+          <section
+            className="clear-invoices-dialog"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="clear-invoices-title"
+            aria-describedby="clear-invoices-description"
+          >
+            <span className="clear-invoices-icon"><Icon name="alert" size={20} /></span>
+            <h2 id="clear-invoices-title">Clear all invoices?</h2>
+            <p id="clear-invoices-description">
+              This permanently deletes all invoices and their uploaded files from
+              your workspace. This cannot be undone. Other workspaces are not
+              affected. Wait for any currently processing invoice to finish.
+            </p>
+            <div className="clear-invoices-actions">
+              <button
+                className="button button-secondary"
+                type="button"
+                autoFocus
+                onClick={() => setConfirmClearOpen(false)}
+              >
+                No, keep invoices
+              </button>
+              <button
+                className="button button-danger"
+                type="button"
+                disabled={clearingInvoices}
+                onClick={() => {
+                  setConfirmClearOpen(false);
+                  onClearAllInvoices();
+                }}
+              >
+                {clearingInvoices ? "Clearing…" : "Yes, clear all"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </>
   );
 }

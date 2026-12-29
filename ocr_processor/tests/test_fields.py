@@ -60,6 +60,22 @@ class InvoiceFieldExtractionTests(unittest.TestCase):
         self.assertEqual(fields["total"]["coordinateSpace"], "pixels")
         self.assertEqual(len(fields["total"]["coordinates"]), 4)
 
+    def test_extracts_invoice_number_when_labeled_as_invoice_id(self):
+        text = "Invoice ID: ABC-2026-001"
+        page = PageExtraction(
+            page_number=1,
+            text=text,
+            method="easyocr",
+            regions=(region(text, 10),),
+        )
+
+        fields = extract_invoice_fields(
+            DocumentExtraction(source_file="invoice.png", pages=(page,))
+        )
+
+        self.assertEqual(fields["invoiceNumber"]["value"], "ABC-2026-001")
+        self.assertEqual(fields["invoiceNumber"]["source"], "easyocr")
+
     def test_extracts_indian_lakh_amounts_and_adds_split_gst_lines(self):
         page = PageExtraction(
             page_number=1,
