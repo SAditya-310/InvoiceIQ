@@ -1,137 +1,120 @@
 # InvoiceIQ
 
-InvoiceIQ is an invoice review workspace that turns uploaded PDF and image
-documents into structured data. It extracts invoice fields with OCR, shows
-where each value came from, highlights possible duplicates and arithmetic
-issues, and keeps a record of reviewer changes.
+InvoiceIQ is a full-stack invoice intake and review platform for organizations.
+It accepts PDF, JPG, and PNG documents, extracts invoice information, identifies
+possible duplicates, flags calculation issues, and gives reviewers a workspace
+to verify and correct results.
 
-Built for small finance teams, InvoiceIQ keeps each organization's invoices
-private and gives reviewers one place to upload, inspect, compare, correct, and
-resolve invoices.
+## Features
+
+- Organization signup and login
+- PDF, JPG, and PNG invoice uploads
+- OCR-based text and invoice field extraction
+- Vendor, invoice number, date, currency, subtotal, tax, and total extraction
+- Duplicate invoice detection
+- Arithmetic and review checks
+- Invoice history and search
+- Editable extraction results
+- Review audit history
+- Organization-level invoice isolation
 
 ## Screenshots
 
-### Workspace overview
+### Workspace Overview
 
 ![InvoiceIQ workspace overview](./frontend/src/assets/Dashboard.png)
 
-### Invoice history
+### Invoice History
 
-![InvoiceIQ searchable invoice history](./frontend/src/assets/invoices.png)
+![InvoiceIQ invoice history](./frontend/src/assets/invoices.png)
 
-### Extraction and review
+### Invoice Review
 
-![InvoiceIQ extraction and review analysis](./frontend/src/assets/uploads.png)
+![InvoiceIQ invoice review](./frontend/src/assets/uploads.png)
 
-## What it does
+## Tech Stack
 
-- Upload PDF, JPG, and PNG invoices
-- Extract vendor, invoice number, dates, currency, subtotal, tax, and total
-- Preserve the source and confidence of extracted values
-- Identify possible duplicate invoices
-- Flag arithmetic and other review issues
-- Let reviewers correct fields and record audit activity
-- Separate invoice processing, history, and review workflows
-- Keep invoices and sessions scoped to each organization
-
-Risk and duplicate signals help prioritize human review. They are not fraud
-determinations.
-
-## How it works
-
-The React frontend sends invoices to the FastAPI backend. The backend validates
-and stores the original file, queues the document in MySQL, and a background
-worker processes it.
-
-The processor prefers selectable text from PDF documents. It uses EasyOCR for
-images and scanned PDF pages, then applies rule-based field extraction and
-invoice review checks.
-
-```text
-React frontend
-      |
-      v
-FastAPI backend
-      |
-      +--> MySQL: accounts, sessions, invoices, audit history
-      +--> Local storage: original invoice files
-      |
-      v
-Background OCR worker
-      |
-      v
-Extracted fields + review signals
-```
-
-## Technology
-
-| Layer | Technology |
+| Area | Technology |
 | --- | --- |
-| Frontend | React 19, Vite |
-| Backend | Python, FastAPI, SQLAlchemy |
-| Database | MySQL 8 |
+| Frontend | React, Vite |
+| Backend | Python, FastAPI |
+| Database | MySQL |
 | OCR | EasyOCR, PyMuPDF |
-| Storage | Local filesystem |
-| Testing | pytest, HTTPX |
+| Data Access | SQLAlchemy |
+| Testing | pytest |
 
-## Project structure
+## Project Structure
 
 ```text
-backend/          FastAPI application, database models, routes, and worker
-frontend/         React workspace and invoice review interface
-ocr_processor/    Reusable PDF, image, and field extraction package
+backend/          API, database models, authentication, and processing worker
+frontend/         React web application
+ocr_processor/    PDF and image text extraction package
+processor/        Processing-related application files
 ```
 
-## Run locally
+## Getting Started
 
-You need Python 3.10+, Node.js, and MySQL 8+.
+### Prerequisites
 
-1. Create the `invoiceiq` MySQL database and an application account.
-2. Copy `backend/.env.example` to `backend/.env` and set `MYSQL_URL`.
-3. Create the shared Python environment and install dependencies.
-4. Start FastAPI from the backend directory.
-5. Start the React app from the frontend directory.
+- Python 3.10 or newer
+- Node.js and npm
+- MySQL 8 or newer
+
+### 1. Create the Database
+
+Create a MySQL database and application account:
+
+```sql
+CREATE DATABASE invoiceiq CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+CREATE USER 'invoiceiq_app'@'localhost' IDENTIFIED BY 'replace-with-a-password';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
+ON invoiceiq.* TO 'invoiceiq_app'@'localhost';
+```
+
+### 2. Configure the Backend
 
 ```powershell
-# Python environment
+cd C:\Projects\InvoiceIQ\backend
+Copy-Item .env.example .env
+```
+
+Set `MYSQL_URL` in `backend/.env`:
+
+```env
+MYSQL_URL=mysql+pymysql://invoiceiq_app:replace-with-a-password@127.0.0.1:3306/invoiceiq?charset=utf8mb4
+WEB_ORIGIN=http://localhost:5173
+```
+
+### 3. Install Backend and Processor Dependencies
+
+```powershell
 cd C:\Projects\InvoiceIQ\ocr_processor
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e . -r ..\backend\requirements.txt -r ..\backend\requirements-dev.txt
+```
 
-# API
+### 4. Start the Backend
+
+```powershell
 cd C:\Projects\InvoiceIQ\backend
-Copy-Item .env.example .env
 ..\ocr_processor\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+```
 
-# Frontend
+API documentation is available at `http://localhost:8000/docs`.
+
+### 5. Start the Frontend
+
+```powershell
 cd C:\Projects\InvoiceIQ\frontend
 npm install
 npm run dev
 ```
 
-The frontend normally runs at `http://localhost:5173`. The API runs at
-`http://localhost:8000`, with interactive documentation at
-`http://localhost:8000/docs`.
+The frontend is normally available at `http://localhost:5173`.
 
-## Tests
+## Testing
 
 ```powershell
 cd C:\Projects\InvoiceIQ\backend
 ..\ocr_processor\.venv\Scripts\python.exe -m pytest
-
-cd C:\Projects\InvoiceIQ\frontend
-npm run build
 ```
-
-## Current limitations
-
-- Extraction works best with consistent, text-based invoice layouts.
-- Line-item extraction is not implemented.
-- Original document preview is not implemented in the frontend.
-- Duplicate and risk results are review signals, not approval decisions.
-
-## Component documentation
-
-- [Backend](./backend/README.md)
-- [Frontend](./frontend/README.md)
-- [Document processor](./ocr_processor/README.md)
